@@ -1,0 +1,121 @@
+import java.sql.*;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+
+public class DatabaseManager {
+
+    private static final String DB_URL = "jdbc:sqlite:vehicle_rental.db";
+    private static final DateTimeFormatter dtf = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+
+    public static Connection connect() throws SQLException {
+        return DriverManager.getConnection(DB_URL);
+    }
+
+    public static void initializeDatabase() {
+        String createVehiclesTable = "CREATE TABLE IF NOT EXISTS vehicles (id TEXT PRIMARY KEY, type TEXT NOT NULL, model TEXT NOT NULL, price_per_hour REAL NOT NULL, is_available INTEGER NOT NULL);";
+        String createRentalsTable = "CREATE TABLE IF NOT EXISTS rent_records (record_id INTEGER PRIMARY KEY AUTOINCREMENT, customer_name TEXT NOT NULL, license TEXT NOT NULL, security_id TEXT NOT NULL, vehicle_id TEXT NOT NULL, start_time TEXT NOT NULL, return_time TEXT, amount_paid REAL, payment_method TEXT, FOREIGN KEY (vehicle_id) REFERENCES vehicles(id));";
+        try (Connection conn = connect(); Statement stmt = conn.createStatement()) {
+            stmt.execute(createVehiclesTable);
+            stmt.execute(createRentalsTable);
+        } catch (SQLException e) { System.out.println("DB Init Error: " + e.getMessage()); }
+    }
+
+    public static List<VehicleRentalApplication.Vehicle> getAllVehicles() {
+        List<VehicleRentalApplication.Vehicle> vehicles = new ArrayList<>();
+        try (Connection conn = connect(); Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery("SELECT * FROM vehicles")) {
+            while (rs.next()) {
+                VehicleRentalApplication.Vehicle v = new VehicleRentalApplication.Vehicle(rs.getString("id"), rs.getString("type"), rs.getString("model"), rs.getDouble("price_per_hour"));
+                v.setAvailable(rs.getInt("is_available") == 1);
+                vehicles.add(v);
+            }
+        } catch (SQLException e) { System.out.println("Get Vehicles Error: " + e.getMessage()); }
+        return vehicles;
+    }
+
+    public static void addVehicle(VehicleRentalApplication.Vehicle vehicle) {
+        String sql = "INSERT INTO vehicles(id, type, model, price_per_hour, is_available) VALUES(?,?,?,?,?)";
+        try (Connection conn = connect(); PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, vehicle.getId());
+            pstmt.setString(2, vehicle.getType());
+            pstmt.setString(3, vehicle.getModel());
+            pstmt.setDouble(4, vehicle.getPricePerHour());
+            pstmt.setInt(5, 1);
+            pstmt.executeUpdate();
+        } catch (SQLException e) { System.out.println("Add Vehicle Error: " + e.getMessage()); }
+    }
+
+    public static void removeVehicle(String id) {
+        try (Connection conn = connect(); PreparedStatement pstmt = conn.prepareStatement("DELETE FROM vehicles WHERE id = ?")) {
+            pstmt.setString(1, id);
+            pstmt.executeUpdate();
+        } catch (SQLException e) { System.out.println("Remove Vehicle Error: " + e.getMessage()); }
+    }
+
+    public static void addRentRecord(VehicleRentalApplication.RentRecord record) {
+        String sql = "INSERT INTO rent_records(customer_name, license, security_id, vehicle_id, start_time) VALUES(?,?,?,?,?)";
+        try (Connection conn = connect()) {
+            conn.setAutoCommit(false);
+            try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
+                pstmt.setString(1, record.getCustomerName());
+                pstmt.setString(2, record.getLicense());
+                pstmt.setString(3, record.getSecurityId());
+                pstmt.setString(4, record.getVehicle().getId());
+                pstmt.setString(5, record.getStartTime().format(dtf));
+                pstmt.executeUpdate();
+                updateVehicleAvailability(record.getVehicle().getId(), false, conn);
+                conn.commit();
+            } catch (SQLException e) { conn.rollback(); System.out.println("Add Rent Record Error: " + e.getMessage()); }
+        } catch (SQLException e) { System.out.println("Rental Transaction Error: " + e.getMessage()); }
+    }
+
+    public static List<VehicleRentalApplication.RentRecord> getActiveRentals() {
+        List<VehicleRentalApplication.RentRecord> records = new ArrayList<>();
+        try (Connection conn = connect(); Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery("SELECT * FROM rent_records WHERE return_time IS NULL")) {
+            while (rs.next()) {
+                VehicleRentalApplication.Vehicle rentedVehicle = findVehicleById(rs.getString("vehicle_id"), conn);
+                if (rentedVehicle != null) {
+                    rentedVehicle.setAvailable(false);
+                    records.add(new VehicleRentalApplication.RentRecord(rs.getInt("record_id"), rs.getString("customer_name"), rs.getString("license"), rs.getString("security_id"), rentedVehicle, LocalDateTime.parse(rs.getString("start_time"), dtf)));
+                }
+            }
+        } catch (SQLException e) { System.out.println("Get Active Rentals Error: " + e.getMessage()); }
+        return records;
+    }
+
+    private static VehicleRentalApplication.Vehicle findVehicleById(String id, Connection conn) throws SQLException {
+        try (PreparedStatement pstmt = conn.prepareStatement("SELECT * FROM vehicles WHERE id = ?")) {
+            pstmt.setString(1, id);
+            ResultSet rs = pstmt.executeQuery();
+            if (rs.next()) {
+                return new VehicleRentalApplication.Vehicle(rs.getString("id"), rs.getString("type"), rs.getString("model"), rs.getDouble("price_per_hour"));
+            }
+        }
+        return null;
+    }
+
+    public static void completeReturn(VehicleRentalApplication.RentRecord record) {
+        String sql = "UPDATE rent_records SET return_time = ?, amount_paid = ?, payment_method = ? WHERE record_id = ?";
+        try (Connection conn = connect()) {
+            conn.setAutoCommit(false);
+            try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
+                pstmt.setString(1, record.getReturnTime().format(dtf));
+                pstmt.setDouble(2, record.getAmountPaid());
+                pstmt.setString(3, record.getPaymentMethod());
+                pstmt.setInt(4, record.getId());
+                pstmt.executeUpdate();
+                updateVehicleAvailability(record.getVehicle().getId(), true, conn);
+                conn.commit();
+            } catch (SQLException e) { conn.rollback(); System.out.println("Complete Return Error: " + e.getMessage()); }
+        } catch (SQLException e) { System.out.println("Return Transaction Error: " + e.getMessage()); }
+    }
+
+    private static void updateVehicleAvailability(String vehicleId, boolean isAvailable, Connection conn) throws SQLException {
+        try (PreparedStatement pstmt = conn.prepareStatement("UPDATE vehicles SET is_available = ? WHERE id = ?")) {
+            pstmt.setInt(1, isAvailable ? 1 : 0);
+            pstmt.setString(2, vehicleId);
+            pstmt.executeUpdate();
+        }
+    }
+}
